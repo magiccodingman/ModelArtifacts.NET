@@ -116,3 +116,26 @@ job logs did not establish it as the sole cause of the old macOS failure.
 
 This document is the follow-up inventory. None of these deferred experiments is
 represented as already measured, fixed, or production-validated.
+
+## Local validation of this change
+
+- .NET SDK 10.0.404 / runtime 10.0.15 on Debian 13 x64.
+- Full solution Release build: zero warnings and zero errors.
+- Managed suite: 77 passed, zero failed, zero skipped, including the separate-process
+  crash/lease recovery fixture and corrupt per-file cache metadata cases.
+- Expanded local/HTTP/cache/lease/fallback smoke passed through normal managed
+  `dotnet run`. This execution is not a Native AOT publication result.
+- Native AOT shared-library publication was attempted with single-process MSBuild,
+  explicit DOTNET_ROOT/PATH and shared compilation disabled. The local SDK could not
+  create/connect its ComputeManagedAssemblies task host (MSB4216/MSB4027), before the
+  C smoke could run. Cross-platform Native AOT validation remains the CI gate;
+  no local native success is claimed.
+
+The review's initial report and evidence remain historical records of the old code.
+These tests assert the corrected behavior rather than reproducing the old failures.
+
+## Linked implementation review
+
+Embedding integration: [OnnxTextEmbeddings.NET PR #15](https://github.com/magiccodingman/OnnxTextEmbeddings.NET/pull/15). Companion infrastructure: https://github.com/magiccodingman/OnnxModelRuntime.NET/pull/5.
+
+The embedding PR contains the original audit PDF/evidence and an explicit pinned-package integration path. Release the corrected infrastructure packages before releasing the embedding package; no merge or package publication has been performed by this review.

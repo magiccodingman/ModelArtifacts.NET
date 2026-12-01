@@ -274,8 +274,13 @@ internal static class ArtifactPathSafety
         foreach (var part in normalized.Split('/'))
         {
             cursor = Path.Combine(cursor, part);
-            if ((File.Exists(cursor) || Directory.Exists(cursor)) && (File.GetAttributes(cursor) & FileAttributes.ReparsePoint) != 0)
-                throw new ArtifactDownloadException($"Artifact path '{relative}' contains a symbolic link or reparse point.");
+            try
+            {
+                if ((File.GetAttributes(cursor) & FileAttributes.ReparsePoint) != 0)
+                    throw new ArtifactDownloadException($"Artifact path '{relative}' contains a symbolic link or reparse point.");
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
         }
         return destination;
     }

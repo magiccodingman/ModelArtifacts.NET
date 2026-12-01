@@ -337,8 +337,12 @@ public sealed class ArtifactManager : IDisposable
         var files = snapshot.Files;
         if (validation == ArtifactCacheValidation.ExistenceAndSize && files is not null && files.Count == paths.Length)
         {
+            if (files.Any(f => f is null || string.IsNullOrWhiteSpace(f.Path) || f.Length < 0 ||
+                f.Sha256 is null || f.Sha256.Length != 64 || !f.Sha256.All(Uri.IsHexDigit)))
+                throw new ArtifactException("Current file integrity metadata is invalid.");
             var records = files.OrderBy(f => f.Path, StringComparer.Ordinal).ToArray();
-            if (!records.Select(f => f.Path).SequenceEqual(paths, StringComparer.Ordinal) || records.Any(f => f.Length < 0 || f.Sha256 is null || f.Sha256.Length != 64))
+            if (!records.Select(f => f.Path).SequenceEqual(paths, StringComparer.Ordinal) ||
+                !Fingerprint(records).Equals(snapshot.ArtifactFingerprint, StringComparison.OrdinalIgnoreCase))
                 throw new ArtifactException("Current file integrity metadata is invalid.");
             foreach (var file in records)
             {

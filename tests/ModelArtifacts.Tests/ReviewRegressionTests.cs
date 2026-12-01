@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
+using System.Runtime.InteropServices;
 using ModelArtifacts.Native;
 using Xunit;
 
@@ -147,6 +149,43 @@ public sealed class ReviewRegressionTests
         Assert.Null(await manager.GetCurrentAsync());
     }
 
+    [Theory]
+    [InlineData("null-record")]
+    [InlineData("null-hash")]
+    [InlineData("non-hex")]
+    [InlineData("wrong-digest")]
+    [InlineData("null-path")]
+    public async Task Size_policy_rejects_corrupt_file_metadata_without_crashing(string corruption)
+    {
+        using var temp = new Temp();
+        using var client = Client(_ => Bytes("abc"));
+        using var manager = new ArtifactManager(new Source(), new() { CacheDirectory = temp.Path, CacheValidation = ArtifactCacheValidation.ExistenceAndSize }, client);
+        using var first = await manager.ResolveCandidateAsync();
+        await manager.PromoteAsync(first);
+        var path = Path.Combine(first.CacheRoot!, "current.json");
+        var json = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+        if (corruption == "null-record") json["files"]![0] = null;
+        else if (corruption == "null-hash") json["files"]![0]!["sha256"] = null;
+        else if (corruption == "null-path") json["files"]![0]!["path"] = null;
+        else json["files"]![0]!["sha256"] = new string(corruption == "non-hex" ? 'z' : 'f', 64);
+        await File.WriteAllTextAsync(path, json.ToJsonString());
+        Assert.Null(await manager.GetCurrentAsync());
+        using var repair = await manager.RefreshAsync();
+        Assert.True(repair.RequiresPromotion);
+    }
+
+    [Fact]
+    public async Task Snapshot_lookup_rejects_dangling_symbolic_link()
+    {
+        if (OperatingSystem.IsWindows()) return; // Creating symlinks requires privileges not guaranteed on Windows runners.
+        using var temp = new Temp();
+        using var manager = Manager(temp, new Source());
+        using var candidate = await manager.ResolveCandidateAsync();
+        File.CreateSymbolicLink(Path.Combine(candidate.Snapshot.DirectoryPath, "dangling.bin"), Path.Combine(temp.Path, "missing-outside.bin"));
+        Assert.Throws<ArtifactDownloadException>(() => candidate.Snapshot.GetAssetPath("dangling.bin"));
+        Assert.False(File.Exists(Path.Combine(temp.Path, "missing-outside.bin")));
+    }
+
     [Fact]
     public async Task Independent_generation_lease_survives_promotion_until_reader_releases_it()
     {
@@ -206,7 +245,8 @@ public sealed class ReviewRegressionTests
         var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
         var fixture = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../ModelArtifacts.LeaseFixture/bin", configuration, "net10.0/ModelArtifacts.LeaseFixture.dll"));
         Assert.True(File.Exists(fixture), fixture);
-        var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? Environment.ProcessPath!;
+        var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? Path.GetFullPath(Path.Combine(
+            RuntimeEnvironment.GetRuntimeDirectory(), "../../../", OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet"));
         var start = new ProcessStartInfo(host) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true };
         start.ArgumentList.Add(fixture); start.ArgumentList.Add(temp.Path); start.ArgumentList.Add(signal);
         using var child = Process.Start(start)!;

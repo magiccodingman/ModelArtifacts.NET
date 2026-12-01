@@ -20,8 +20,12 @@ jobs:
             rid: linux-x64
           - os: windows-latest
             rid: win-x64
-          - os: macos-latest
+          - os: macos-15-intel
             rid: osx-x64
+            c_arch: x86_64
+          - os: macos-15
+            rid: osx-arm64
+            c_arch: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -60,7 +64,8 @@ jobs:
         run: |
           library=$(find artifacts/native/${{ matrix.rid }} -maxdepth 1 -type f -name '*ModelArtifacts.Native*.dylib' | head -n1)
           test -n "$library"
-          cc native/smoke/c/smoke.c -Inative/include "$library" -Wl,-rpath,@loader_path -o artifacts/native/${{ matrix.rid }}/smoke
+          file "$library"
+          cc -arch ${{ matrix.c_arch }} native/smoke/c/smoke.c -Inative/include "$library" -Wl,-rpath,@loader_path -o artifacts/native/${{ matrix.rid }}/smoke
           ./artifacts/native/${{ matrix.rid }}/smoke native/smoke/assets
       - name: Configure MSVC
         if: runner.os == 'Windows'

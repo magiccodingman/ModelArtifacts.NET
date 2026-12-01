@@ -22,11 +22,22 @@ The artifact layer owns source resolution, artifact selection identity, safe pat
 
 Consumers own required-file policy and all runtime semantics. There is no ONNX Runtime dependency and no tokenizer, tensor, embedding, reranker, prompt, context-window, or vector logic in the package.
 
+Candidates hold OS-backed validation/read leases. Independent snapshot leases can
+span a consumer generation's entire lifetime and outlive candidate promotion.
+Cleanup checks live locks rather than trusting permanent marker files, so process
+crashes release ownership without guessing lease timeouts. Every cache mutation and
+lease acquisition remains under the cross-process cache lock.
+
 ## Current record
 
 `current.json` is the only activation pointer. Downloading and moving a candidate into `snapshots/` does not change it. Promotion writes a temporary current record and atomically replaces `current.json`.
 
 Because the old current record is untouched until promotion, consumer validation/load failure can safely discard the candidate.
+
+The atomic pointer replacement is the commit point. After it, cancellation or
+cleanup errors are diagnostic outcomes, not failed activation. Discard cannot remove
+the current snapshot. Current-file contents are fingerprint-validated by default;
+an invalid cache is reacquired even when the source revision has not changed.
 
 ## Cache identity
 

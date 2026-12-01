@@ -72,8 +72,16 @@ int main(int argc, char** argv) {
     if (status != MA_OK) return fail_with_last_error("ma_candidate_discard", status);
     status = ma_manager_cleanup(manager);
     if (status != MA_OK) return fail_with_last_error("ma_manager_cleanup", status);
+    status = ma_manager_resolve_candidate(manager, 0, &candidate);
+    if (status != MA_OK) return fail_with_last_error("resolve for explicit release", status);
+    status = ma_candidate_release(candidate);
+    if (status != MA_OK) return fail_with_last_error("ma_candidate_release", status);
+    if (ma_candidate_path(candidate, &invalid) != MA_INVALID_HANDLE) return 10;
+    status = ma_manager_resolve_candidate(manager, 0, &candidate);
+    if (status != MA_OK) return fail_with_last_error("resolve for owner destruction", status);
     status = ma_manager_destroy(manager);
     if (status != MA_OK) return fail_with_last_error("ma_manager_destroy", status);
+    if (ma_candidate_path(candidate, &invalid) != MA_INVALID_HANDLE) return 11;
 
     puts("ModelArtifacts.Native C smoke passed");
     return 0;

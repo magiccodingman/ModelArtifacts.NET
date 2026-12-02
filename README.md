@@ -78,7 +78,7 @@ using var artifacts = new ArtifactManager(source, new ArtifactManagerOptions
     UpdatePolicy = ArtifactUpdatePolicy.OnStartup
 });
 
-var candidate = await artifacts.ResolveCandidateAsync();
+using var candidate = await artifacts.ResolveCandidateAsync();
 
 try
 {
@@ -96,7 +96,31 @@ catch
 }
 ```
 
-If `candidate.RequiresPromotion` is `false`, the manager returned an already-current cached snapshot or an unmanaged local directory. Calling `PromoteAsync`/`DiscardAsync` is harmless in those cases.
+`ArtifactCandidate` owns a temporary file lease while the application validates or loads its files. Dispose every candidate, including already-current candidates. `PromoteAsync` and `DiscardAsync` also release that lease. `RequiresPromotion` becomes false after promotion, discard, or disposal. Calling discard on a successfully promoted candidate cannot delete the current snapshot.
+
+For an application that may open snapshot files throughout a model generation's lifetime, retain an independent lease **before** promotion:
+
+```csharp
+using var candidate = await artifacts.ResolveCandidateAsync();
+var generationLease = await artifacts.AcquireSnapshotLeaseAsync(candidate);
+try
+{
+    await ValidateForMyApplicationAsync(candidate.Snapshot.DirectoryPath);
+    await artifacts.PromoteAsync(candidate);
+    // Transfer generationLease to the loaded generation. Dispose it only after
+    // its model/session/tokenizer and every in-flight operation have drained.
+}
+catch
+{
+    generationLease.Dispose();
+    await artifacts.DiscardAsync(candidate);
+    throw;
+}
+```
+
+The lease names the exact candidate snapshot and therefore does not race another process's current-pointer update. `AcquireCurrentAsync` obtains a leased current snapshot without a remote check; `GetCurrentAsync` returns metadata only. Local-directory leases are harmless no-ops. The manager must outlive its candidates and generation leases: disposing it releases its outstanding leases.
+
+Promotion's atomic `current.json` replacement is the activation commit point. Cancellation before it leaves the previous current intact. Cleanup failures or cancellation after it produce optional diagnostics, not a failed activation result. See [migration and review follow-up](docs/review-follow-up.md) for changed cache identities and caller contracts.
 
 ## Artifact snapshots
 
@@ -187,7 +211,9 @@ String assets resolve relative to the manifest URL. Object assets may use relati
 
 For compatibility with earlier consumers, `modelId` is also accepted when `artifactSetId` is absent.
 
-Custom request headers can be provided to the manifest source for private/internal HTTP stores.
+Custom request headers can be provided to the manifest source for private/internal HTTP stores. They are sent only to the manifest's origin (scheme, host and port). An explicit `trustedDownloadOrigins` list may opt trusted CDN origins into receiving those headers. Other asset origins still download, without the source's private headers. HTTPS redirects never downgrade to HTTP.
+
+The manager's default transport disables automatic redirects and follows each hop explicitly, reevaluating headers at every origin. **If you supply your own HttpClient, configure its handler with `AllowAutoRedirect=false` and do not put sensitive credentials in DefaultRequestHeaders.** An injected client's handler/default headers are outside the library's control and can bypass origin scoping. The same requirement applies when directly calling a source's `ResolveAsync` with an injected client.
 
 ## Local directories
 
@@ -248,7 +274,7 @@ A managed cache root contains approximately:
 ```text
 <cache-root>/<stable-source-key-hash>/
   .lock
-  current.json
+current.json
   staging/
   snapshots/
     <revision>-<fingerprint-prefix>/
@@ -257,7 +283,9 @@ A managed cache root contains approximately:
 
 `current.json` is small and replaced atomically. It records the active snapshot, source/cache identity, source revision, selected asset paths, and artifact fingerprint.
 
-Candidate snapshots live under `snapshots/` but are not referenced by `current.json` until promotion succeeds.
+Candidate snapshots live under `snapshots/` but are not referenced by `current.json` until promotion succeeds. Candidate and reader leases hold OS file locks under `candidate-leases/<snapshot>/<lease-id>.lease`. Process termination releases the locks; later cleanup reclaims stale markers and unreferenced snapshots. Live validators/readers remain protected. Cleanup also works when no current snapshot exists.
+
+Hugging Face cache identity includes the **requested** ref in addition to selection identity. Distinct branches, tags and pinned commits never share a current pointer. Source resolution uses the revision endpoint and downloads from the concrete returned SHA.
 
 ## Update policies
 
@@ -291,7 +319,11 @@ candidate.IsOfflineFallback == true
 
 This lets services continue starting and serving with their known-good cached artifacts during Hugging Face/CDN/network outages.
 
-If no current snapshot exists, the source failure is surfaced normally.
+If no valid current snapshot exists, the source failure is surfaced normally. Caller cancellation always propagates. Resolution timeouts can fall back. Transient transfer failures also fall back by default, controlled by `FallbackOnTransientDownloadFailure`; hash/size mismatches and non-transient HTTP failures remain errors.
+
+The default `CacheValidation=ArtifactCacheValidation.Fingerprint` checks selected files against the recorded aggregate SHA-256 fingerprint whenever accepting current. Missing, truncated or changed files invalidate current and trigger same-revision reacquisition. An explicit `ExistenceAndSize` setting reduces disk reads but cannot detect same-size corruption; legacy cache records without file-size metadata still receive a full hash check. Managed files must not be modified while in use. This is corruption detection, not authentication against a local actor who can replace both metadata and files.
+
+`SourceResolutionTimeout` defaults to 100 seconds. `DownloadTimeout` defaults to 30 minutes per complete transfer attempt, including reading the body after headers; increase it for slow/large artifacts or use `Timeout.InfiniteTimeSpan` with your own cancellation. Both respect caller cancellation. `Diagnostics` optionally receives cache-validation, fallback and cleanup outcomes; a throwing diagnostic callback never changes the operation's result. Avoid logging exception details containing confidential source data without your own redaction.
 
 ## Download and cache safety
 
@@ -311,6 +343,8 @@ Managed downloads use the following protections:
 - best-effort cleanup of old snapshots only after successful promotion;
 - retry behavior for temporarily locked files;
 - abandoned staging cleanup.
+
+Downloads hash each chunk while writing and reuse those digests for the artifact fingerprint. They do not reread each completed download merely to compute the aggregate. `MaxConcurrentDownloads` is a bounded per-acquisition limit (default 1); increase it only after measuring your artifact mix and storage/network limits. Validation before promotion deliberately rechecks the candidate's contents after application validation.
 
 A cleanup failure does not roll back or invalidate a successfully promoted current snapshot.
 

@@ -23,15 +23,13 @@ public sealed class HuggingFaceArtifactSource : IModelArtifactSource
 
     public string SourceKind => "huggingface";
     public string SourceIdentity => repositoryId;
-    public string CacheVariant => selection.Identity;
+    public string CacheVariant => $"{selection.Identity}-ref-{ArtifactPathSafety.StableHash(revision)[..12]}";
 
     public async Task<ResolvedArtifactSet> ResolveAsync(HttpClient httpClient, CancellationToken cancellationToken)
     {
         var escapedRepository = string.Join('/', repositoryId.Split('/').Select(Uri.EscapeDataString));
-        var apiUri = new Uri($"https://huggingface.co/api/models/{escapedRepository}?revision={Uri.EscapeDataString(revision)}");
-        using var request = new HttpRequestMessage(HttpMethod.Get, apiUri);
-        AddAuthorization(request);
-        using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        var apiUri = new Uri($"https://huggingface.co/api/models/{escapedRepository}/revision/{Uri.EscapeDataString(revision)}?blobs=true");
+        using var response = await ArtifactHttp.GetAsync(httpClient, apiUri, AddAuthorization, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
             throw new ArtifactSourceException($"Hugging Face returned {(int)response.StatusCode} while resolving '{repositoryId}'.");
 
@@ -44,7 +42,8 @@ public sealed class HuggingFaceArtifactSource : IModelArtifactSource
             .Select(x => new ArtifactAsset(
                 x.FileName!,
                 BuildDownloadUri(repositoryId, concreteRevision, x.FileName!),
-                x.Size))
+                x.Size ?? x.Lfs?.Size,
+                x.Lfs?.Sha256))
             .OrderBy(x => x.Path, StringComparer.Ordinal)
             .ToArray();
 
@@ -57,7 +56,8 @@ public sealed class HuggingFaceArtifactSource : IModelArtifactSource
 
     private void AddAuthorization(HttpRequestMessage request)
     {
-        if (!string.IsNullOrWhiteSpace(accessToken))
+        if (!string.IsNullOrWhiteSpace(accessToken) && request.RequestUri is { } uri &&
+            uri.Scheme == Uri.UriSchemeHttps && uri.Host.Equals("huggingface.co", StringComparison.OrdinalIgnoreCase) && uri.IsDefaultPort)
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
     }
 
@@ -111,14 +111,18 @@ public sealed class HttpManifestArtifactSource : IModelArtifactSource
     private readonly Uri manifestUri;
     private readonly ArtifactSelection? selection;
     private readonly IReadOnlyDictionary<string, string>? headers;
+    private readonly HashSet<string> credentialOrigins;
 
-    public HttpManifestArtifactSource(Uri manifestUri, ArtifactSelection? selection = null, IReadOnlyDictionary<string, string>? headers = null, string? identity = null)
+    public HttpManifestArtifactSource(Uri manifestUri, ArtifactSelection? selection = null, IReadOnlyDictionary<string, string>? headers = null, string? identity = null, IEnumerable<Uri>? trustedDownloadOrigins = null)
     {
         ArgumentNullException.ThrowIfNull(manifestUri);
-        if (!manifestUri.IsAbsoluteUri) throw new ArgumentException("Manifest URI must be absolute.", nameof(manifestUri));
+        ArtifactHttp.ValidateUri(manifestUri);
         this.manifestUri = manifestUri;
         this.selection = selection;
-        this.headers = headers;
+        this.headers = headers is null ? null : new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
+        credentialOrigins = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ArtifactHttp.Origin(manifestUri) };
+        if (trustedDownloadOrigins is not null)
+            foreach (var origin in trustedDownloadOrigins) credentialOrigins.Add(ArtifactHttp.Origin(origin));
         SourceIdentity = identity ?? manifestUri.AbsoluteUri;
     }
 
@@ -128,9 +132,7 @@ public sealed class HttpManifestArtifactSource : IModelArtifactSource
 
     public async Task<ResolvedArtifactSet> ResolveAsync(HttpClient httpClient, CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, manifestUri);
-        ApplyHeaders(request);
-        using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        using var response = await ArtifactHttp.GetAsync(httpClient, manifestUri, ApplyHeaders, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
             throw new ArtifactSourceException($"HTTP artifact manifest returned {(int)response.StatusCode}.");
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -166,6 +168,7 @@ public sealed class HttpManifestArtifactSource : IModelArtifactSource
             }
             if (selection is not null && !selection.Matches(path)) continue;
             var assetUri = Uri.TryCreate(url, UriKind.Absolute, out var absolute) ? absolute : new Uri(manifestUri, url);
+            ArtifactHttp.ValidateUri(assetUri);
             assets.Add(new ArtifactAsset(path, assetUri, size, sha256));
         }
 
@@ -180,7 +183,7 @@ public sealed class HttpManifestArtifactSource : IModelArtifactSource
 
     private void ApplyHeaders(HttpRequestMessage request)
     {
-        if (headers is null) return;
+        if (headers is null || request.RequestUri is null || !credentialOrigins.Contains(ArtifactHttp.Origin(request.RequestUri))) return;
         foreach (var pair in headers) request.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
     }
 }
@@ -199,6 +202,14 @@ internal sealed class HuggingFaceSibling
     public string? FileName { get; init; }
     [JsonPropertyName("size")]
     public long? Size { get; init; }
+    [JsonPropertyName("lfs")]
+    public HuggingFaceLfs? Lfs { get; init; }
+}
+
+internal sealed class HuggingFaceLfs
+{
+    [JsonPropertyName("sha256")] public string? Sha256 { get; init; }
+    [JsonPropertyName("size")] public long? Size { get; init; }
 }
 
 internal sealed class HttpManifestDto

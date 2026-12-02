@@ -11,7 +11,7 @@ internal static unsafe class NativeRuntime
 {
     public const uint AbiVersion = 1;
     private static readonly ConcurrentDictionary<nint, ArtifactManager> Managers = new();
-    private static readonly ConcurrentDictionary<nint, ArtifactCandidate> Candidates = new();
+    private static readonly ConcurrentDictionary<nint, (nint Manager, ArtifactCandidate Candidate)> Candidates = new();
     private static long nextHandle;
 
     [ThreadStatic]
@@ -40,17 +40,29 @@ internal static unsafe class NativeRuntime
     }
 
     public static ArtifactManager GetManager(nint handle) => Managers.TryGetValue(handle, out var manager) ? manager : throw new InvalidHandleException("Invalid artifact manager handle.");
-    public static ArtifactManager RemoveManager(nint handle) => Managers.TryRemove(handle, out var manager) ? manager : throw new InvalidHandleException("Invalid artifact manager handle.");
+    public static ArtifactManager RemoveManager(nint handle)
+    {
+        if (!Managers.TryRemove(handle, out var manager)) throw new InvalidHandleException("Invalid artifact manager handle.");
+        foreach (var entry in Candidates)
+            if (entry.Value.Manager == handle && Candidates.TryRemove(entry.Key, out var owned)) owned.Candidate.Dispose();
+        return manager;
+    }
 
-    public static nint AddCandidate(ArtifactCandidate candidate)
+    public static nint AddCandidate(nint managerHandle, ArtifactCandidate candidate)
     {
         var handle = NewHandle();
-        if (!Candidates.TryAdd(handle, candidate)) throw new InvalidOperationException("Unable to allocate candidate handle.");
+        if (!Candidates.TryAdd(handle, (managerHandle, candidate))) throw new InvalidOperationException("Unable to allocate candidate handle.");
+        // Destroy may race an asynchronous resolution. Never leave an ownerless handle rooted.
+        if (!Managers.ContainsKey(managerHandle))
+        {
+            if (Candidates.TryRemove(handle, out var owned)) owned.Candidate.Dispose();
+            throw new InvalidHandleException("Artifact manager was destroyed while resolving a candidate.");
+        }
         return handle;
     }
 
-    public static ArtifactCandidate GetCandidate(nint handle) => Candidates.TryGetValue(handle, out var candidate) ? candidate : throw new InvalidHandleException("Invalid artifact candidate handle.");
-    public static ArtifactCandidate RemoveCandidate(nint handle) => Candidates.TryRemove(handle, out var candidate) ? candidate : throw new InvalidHandleException("Invalid artifact candidate handle.");
+    public static ArtifactCandidate GetCandidate(nint handle) => Candidates.TryGetValue(handle, out var entry) ? entry.Candidate : throw new InvalidHandleException("Invalid artifact candidate handle.");
+    public static ArtifactCandidate RemoveCandidate(nint handle) => Candidates.TryRemove(handle, out var entry) ? entry.Candidate : throw new InvalidHandleException("Invalid artifact candidate handle.");
 
     public static string ReadUtf8(byte* value, nuint length)
     {

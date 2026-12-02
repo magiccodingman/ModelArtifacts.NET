@@ -46,6 +46,8 @@ int ma_candidate_metadata_json(ma_handle candidate_handle, ma_buffer* output);
 int ma_candidate_path(ma_handle candidate_handle, ma_buffer* output);
 int ma_candidate_promote(ma_handle manager_handle, ma_handle candidate_handle, int cleanup_obsolete_snapshots);
 int ma_candidate_discard(ma_handle manager_handle, ma_handle candidate_handle);
+/* Release a candidate handle/lease without activating or deleting its files. */
+int ma_candidate_release(ma_handle candidate_handle);
 int ma_manager_cleanup(ma_handle manager_handle);
 
 #ifdef __cplusplus

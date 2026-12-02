@@ -57,4 +57,14 @@ Hugging Face:
 6. `ma_manager_cleanup` when desired
 7. `ma_manager_destroy`
 
+`ma_candidate_release(candidate)` is available when no promotion/deletion is wanted.
+It consumes the candidate handle and releases its validation lease. Destroying the
+owning manager also releases and invalidates its remaining candidate handles.
+Successful promote/discard consume the handle as before. A handle returned by one
+manager is not a separately owned object that may outlive that manager.
+
+ABI v1 does not yet expose the managed independent `ArtifactSnapshotLease` handle.
+See [review follow-up](review-follow-up.md) for generation lifetime and remaining
+native-reader integration work.
+
 The repository C smoke consumer follows the same lifecycle against a tiny local artifact directory.

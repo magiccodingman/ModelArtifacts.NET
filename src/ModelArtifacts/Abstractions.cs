@@ -10,6 +10,14 @@ public enum ArtifactUpdatePolicy
     Never = 3
 }
 
+public enum ArtifactCacheValidation
+{
+    Fingerprint = 0,
+    ExistenceAndSize = 1
+}
+
+public sealed record ArtifactDiagnostic(string Operation, string Message, Exception? Error = null);
+
 public sealed record ArtifactAsset(string Path, Uri Uri, long? Size = null, string? Sha256 = null);
 
 public sealed record ResolvedArtifactSet(
@@ -54,7 +62,7 @@ public sealed class ArtifactSelection
     {
         ArgumentNullException.ThrowIfNull(paths);
         if (paths.Length == 0) throw new ArgumentException("At least one asset path is required.", nameof(paths));
-        return new ArtifactSelection(identity, Normalize(paths), [], false);
+        return new ArtifactSelection(identity, paths.Select(ArtifactPathSafety.ValidateRelativePath).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray(), [], false);
     }
 
     public static ArtifactSelection Patterns(string identity, params string[] patterns)
@@ -107,6 +115,12 @@ public sealed class ArtifactManagerOptions
     public TimeSpan LockRetryDelay { get; set; } = TimeSpan.FromMilliseconds(250);
     public int LockedFileDeleteRetries { get; set; } = 5;
     public TimeSpan LockedFileDeleteRetryDelay { get; set; } = TimeSpan.FromMilliseconds(200);
+    public ArtifactCacheValidation CacheValidation { get; set; } = ArtifactCacheValidation.Fingerprint;
+    public int MaxConcurrentDownloads { get; set; } = 1;
+    public TimeSpan SourceResolutionTimeout { get; set; } = TimeSpan.FromSeconds(100);
+    public TimeSpan DownloadTimeout { get; set; } = TimeSpan.FromMinutes(30);
+    public bool FallbackOnTransientDownloadFailure { get; set; } = true;
+    public Action<ArtifactDiagnostic>? Diagnostics { get; set; }
 
     internal Func<TimeSpan, CancellationToken, Task>? DelayOverride { get; set; }
     internal Func<string, CancellationToken, Task>? DeleteDirectoryOverride { get; set; }
@@ -117,12 +131,23 @@ public sealed class ArtifactManagerOptions
         if (LockRetryDelay < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(LockRetryDelay));
         if (LockedFileDeleteRetries < 0) throw new ArgumentOutOfRangeException(nameof(LockedFileDeleteRetries));
         if (LockedFileDeleteRetryDelay < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(LockedFileDeleteRetryDelay));
+        if (!Enum.IsDefined(UpdatePolicy)) throw new ArgumentOutOfRangeException(nameof(UpdatePolicy));
+        if (!Enum.IsDefined(CacheValidation)) throw new ArgumentOutOfRangeException(nameof(CacheValidation));
+        if (MaxConcurrentDownloads < 1) throw new ArgumentOutOfRangeException(nameof(MaxConcurrentDownloads));
+        ValidateTimeout(SourceResolutionTimeout, nameof(SourceResolutionTimeout));
+        ValidateTimeout(DownloadTimeout, nameof(DownloadTimeout));
+    }
+
+    private static void ValidateTimeout(TimeSpan value, string name)
+    {
+        if (value != Timeout.InfiniteTimeSpan && (value <= TimeSpan.Zero || value.TotalMilliseconds > uint.MaxValue - 1))
+            throw new ArgumentOutOfRangeException(name);
     }
 }
 
 public sealed class ArtifactSnapshot
 {
-    internal ArtifactSnapshot(string artifactSetId, string sourceKind, string sourceIdentity, string sourceRevision, string artifactFingerprint, string directoryPath, IReadOnlyList<string> assetPaths, bool isManaged)
+    internal ArtifactSnapshot(string artifactSetId, string sourceKind, string sourceIdentity, string sourceRevision, string artifactFingerprint, string directoryPath, IReadOnlyList<string> assetPaths, bool isManaged, IReadOnlyList<ArtifactFileRecord>? files = null)
     {
         ArtifactSetId = artifactSetId;
         SourceKind = sourceKind;
@@ -130,8 +155,9 @@ public sealed class ArtifactSnapshot
         SourceRevision = sourceRevision;
         ArtifactFingerprint = artifactFingerprint;
         DirectoryPath = directoryPath;
-        AssetPaths = assetPaths;
+        AssetPaths = Array.AsReadOnly(assetPaths.ToArray());
         IsManaged = isManaged;
+        Files = files;
     }
 
     public string ArtifactSetId { get; }
@@ -142,31 +168,58 @@ public sealed class ArtifactSnapshot
     public string DirectoryPath { get; }
     public IReadOnlyList<string> AssetPaths { get; }
     public bool IsManaged { get; }
+    internal IReadOnlyList<ArtifactFileRecord>? Files { get; }
 
     public string GetAssetPath(string relativePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(relativePath);
-        var normalized = ArtifactPathSafety.ValidateRelativePath(relativePath);
-        return Path.GetFullPath(Path.Combine(DirectoryPath, normalized));
+        return ArtifactPathSafety.EnsureContained(DirectoryPath, relativePath);
     }
 }
 
-public sealed class ArtifactCandidate
+public sealed class ArtifactCandidate : IDisposable
 {
-    internal ArtifactCandidate(ArtifactSnapshot snapshot, bool requiresPromotion, bool isOfflineFallback, string? cacheRoot, string cacheIdentity)
+    private readonly bool requiresPromotion;
+    private int state;
+    private CacheLease? lease;
+
+    internal ArtifactCandidate(ArtifactSnapshot snapshot, bool requiresPromotion, bool isOfflineFallback, string? cacheRoot, string cacheIdentity, CacheLease? lease = null)
     {
         Snapshot = snapshot;
-        RequiresPromotion = requiresPromotion;
+        this.requiresPromotion = requiresPromotion;
         IsOfflineFallback = isOfflineFallback;
         CacheRoot = cacheRoot;
         CacheIdentity = cacheIdentity;
+        this.lease = lease;
     }
 
     public ArtifactSnapshot Snapshot { get; }
-    public bool RequiresPromotion { get; }
+    public bool RequiresPromotion => requiresPromotion && Volatile.Read(ref state) == 0;
     public bool IsOfflineFallback { get; }
     internal string? CacheRoot { get; }
     internal string CacheIdentity { get; }
+
+    internal void Complete() => Dispose();
+
+    /// <summary>Releases validation/read protection. Does not delete or activate files.</summary>
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref state, 1);
+        Interlocked.Exchange(ref lease, null)?.Dispose();
+    }
+}
+
+/// <summary>Protects one exact managed snapshot from cleanup until disposed.</summary>
+public sealed class ArtifactSnapshotLease : IDisposable
+{
+    private CacheLease? lease;
+    internal ArtifactSnapshotLease(ArtifactSnapshot snapshot, CacheLease? lease)
+    {
+        Snapshot = snapshot;
+        this.lease = lease;
+    }
+    public ArtifactSnapshot Snapshot { get; }
+    public void Dispose() => Interlocked.Exchange(ref lease, null)?.Dispose();
 }
 
 public class ArtifactException : Exception
@@ -185,18 +238,59 @@ public sealed class ArtifactDownloadException : ArtifactException
 {
     public ArtifactDownloadException(string message) : base(message) { }
     public ArtifactDownloadException(string message, Exception innerException) : base(message, innerException) { }
+    internal ArtifactDownloadException(string message, Exception? innerException, bool isTransient)
+        : base(message, innerException!) => IsTransient = isTransient;
+    public bool IsTransient { get; }
 }
 
 internal static class ArtifactPathSafety
 {
     internal static string ValidateRelativePath(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || Path.IsPathRooted(path))
+        if (string.IsNullOrWhiteSpace(path))
             throw new ArtifactDownloadException($"Invalid artifact path '{path}'.");
-        var normalized = path.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
-        if (normalized.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries).Any(x => x == ".."))
+        var normalized = path.Replace('\\', '/');
+        var parts = normalized.Split('/');
+        if (Path.IsPathRooted(normalized) || normalized.StartsWith('/') ||
+            normalized.Any(c => c < 32 || c is ':' or '<' or '>' or '"' or '|' or '?' or '*') ||
+            parts.Any(x => x.Length == 0 || x is "." or ".." || x.EndsWith('.') || x.EndsWith(' ') || IsDeviceName(x)))
             throw new ArtifactDownloadException($"Invalid artifact path '{path}'.");
         return normalized;
+    }
+
+    internal static StringComparer PathComparer => OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    internal static string EnsureContained(string root, string relative)
+    {
+        var normalized = ValidateRelativePath(relative);
+        var rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var destination = Path.GetFullPath(Path.Combine(rootFull, normalized));
+        var prefix = Path.EndsInDirectorySeparator(rootFull) ? rootFull : rootFull + Path.DirectorySeparatorChar;
+        var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!destination.StartsWith(prefix, comparison))
+            throw new ArtifactDownloadException($"Artifact path '{relative}' escapes its root.");
+        var cursor = rootFull;
+        foreach (var part in normalized.Split('/'))
+        {
+            cursor = Path.Combine(cursor, part);
+            try
+            {
+                if ((File.GetAttributes(cursor) & FileAttributes.ReparsePoint) != 0)
+                    throw new ArtifactDownloadException($"Artifact path '{relative}' contains a symbolic link or reparse point.");
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+        return destination;
+    }
+
+    private static bool IsDeviceName(string value)
+    {
+        var stem = value.Split('.')[0];
+        return stem.Equals("CON", StringComparison.OrdinalIgnoreCase) || stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) || stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+            (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) || stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) && stem[3] is >= '1' and <= '9');
     }
 
     internal static string StableHash(string value)

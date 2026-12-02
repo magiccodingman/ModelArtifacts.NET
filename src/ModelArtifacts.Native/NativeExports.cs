@@ -71,7 +71,7 @@ internal static unsafe class NativeExports
             if (outputCandidateHandle is null) throw new ArgumentNullException(nameof(outputCandidateHandle));
             *outputCandidateHandle = 0;
             var candidate = NativeRuntime.GetManager(managerHandle).ResolveCandidateAsync(forceRemoteCheck != 0).GetAwaiter().GetResult();
-            *outputCandidateHandle = NativeRuntime.AddCandidate(candidate);
+            *outputCandidateHandle = NativeRuntime.AddCandidate(managerHandle, candidate);
             return (int)MaStatus.Ok;
         }
         catch (Exception ex) { return Fail(ex); }
@@ -110,7 +110,7 @@ internal static unsafe class NativeExports
             var manager = NativeRuntime.GetManager(managerHandle);
             var candidate = NativeRuntime.GetCandidate(candidateHandle);
             manager.PromoteAsync(candidate, cleanupObsoleteSnapshots != 0).GetAwaiter().GetResult();
-            NativeRuntime.RemoveCandidate(candidateHandle);
+            NativeRuntime.RemoveCandidate(candidateHandle).Dispose();
             return (int)MaStatus.Ok;
         }
         catch (Exception ex) { return Fail(ex); }
@@ -125,7 +125,7 @@ internal static unsafe class NativeExports
             var manager = NativeRuntime.GetManager(managerHandle);
             var candidate = NativeRuntime.GetCandidate(candidateHandle);
             manager.DiscardAsync(candidate).GetAwaiter().GetResult();
-            NativeRuntime.RemoveCandidate(candidateHandle);
+            NativeRuntime.RemoveCandidate(candidateHandle).Dispose();
             return (int)MaStatus.Ok;
         }
         catch (Exception ex) { return Fail(ex); }
@@ -138,6 +138,18 @@ internal static unsafe class NativeExports
         try
         {
             NativeRuntime.GetManager(managerHandle).CleanupAsync().GetAwaiter().GetResult();
+            return (int)MaStatus.Ok;
+        }
+        catch (Exception ex) { return Fail(ex); }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "ma_candidate_release", CallConvs = [typeof(CallConvCdecl)])]
+    public static int CandidateRelease(nint candidateHandle)
+    {
+        NativeRuntime.ClearError();
+        try
+        {
+            if (candidateHandle != 0) NativeRuntime.RemoveCandidate(candidateHandle).Dispose();
             return (int)MaStatus.Ok;
         }
         catch (Exception ex) { return Fail(ex); }
